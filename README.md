@@ -11,7 +11,7 @@ terminal failure. It leaves the label in place during retries.
 GitHub signed pull_request event
   -> Modal ASGI receiver -> Modal Dict state coordinator -> Modal CPU review function
   -> pinned base/head evidence -> Wrev under Wasmtime
-  -> host model transport -> private Inkling vLLM on one Modal B200
+  -> host model transport -> private Inkling vLLM on one Modal L40S
   -> durable result -> publisher updates start comment + clears trigger
 ```
 
@@ -28,7 +28,7 @@ fetching evidence or writing to GitHub.
   each requesting 0.125 CPU and 128 MiB, with hard limits of 1 CPU and 256 MiB.
   Each attempt gets up to 60 minutes total, including up to 300 seconds for
   evidence prep. Its 65-minute database lease outlasts the function timeout.
-- Model: one B200 (TP1), zero warm containers, 60-second idle window; up to four
+- Model: one L40S (TP1), zero warm containers, 15-minute idle window; up to four
   concurrent HTTP inputs enter the same server. vLLM derives context length
   from the pinned model and chooses its scheduler defaults. The host does not
   impose a per-turn token or time cap, a model turn count, or JSONL/SSE byte caps.

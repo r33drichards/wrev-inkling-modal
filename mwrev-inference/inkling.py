@@ -30,6 +30,7 @@ def server_command():
         "--max-model-len", str(CONTEXT_TOKENS), "--max-num-seqs", str(MAX_INPUTS),
         "--reasoning-parser", "inkling", "--tool-call-parser", "inkling",
         "--enable-auto-tool-choice",
+        "--enable-prefix-caching",
         "--speculative-config", json.dumps({
             "method": "dspark", "num_speculative_tokens": 7,
             "draft_sample_method": "probabilistic",
@@ -39,7 +40,7 @@ def server_command():
 @app.function(
     image=image, gpu=GPU, cpu=4, memory=16384,
     volumes={CACHE_MOUNT: cache}, min_containers=0,
-    max_containers=1, scaledown_window=60, timeout=240, startup_timeout=900,
+    max_containers=1, scaledown_window=900, timeout=240, startup_timeout=900,
 )
 @modal.concurrent(max_inputs=MAX_INPUTS)
 @modal.web_server(PORT, startup_timeout=900, requires_proxy_auth=True)

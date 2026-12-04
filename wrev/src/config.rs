@@ -61,6 +61,19 @@ pub fn chatgpt_token() -> Result<String> {
     }
 }
 
+/// ChatGPT-token Responses path rejects `prompt_cache_retention` with a
+/// 400, so it is opt-in via WREV_PROMPT_CACHE_RETENTION (for example "24h"
+/// on API-key deployments) and "off" forces omission.
+pub fn prompt_cache_retention() -> Result<Option<String>> {
+    match optional(environment()?, "WREV_PROMPT_CACHE_RETENTION")? {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") => {
+            Ok(None)
+        }
+        Some(value) => Ok(Some(value)),
+    }
+}
+
 pub fn required(key: &str) -> Result<String> {
     let value = optional(environment()?, key)?.with_context(|| format!("Set {key}"))?;
     ensure!(!value.trim().is_empty(), "{key} is empty");
