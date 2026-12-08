@@ -16,7 +16,8 @@ Perform a comprehensive review of the frozen pull request. Report actionable fin
    - Check that code and APIs are accurately documented.
    - Check that the README covers user-facing changes.
 
-Use run_js with the read-only fs API. Read PR metadata from /work/pr/pr.json
+Use run_js with the read-only fs API, and record confirmed findings with
+the report_finding tool. Read PR metadata from /work/pr/pr.json
 and the diff from /work/pr/diff.patch. The pinned head tree is /work/repo and
 the pinned base tree is /work/base. fs.readText(path, {startLine, maxLines})
 returns text, start_line, and next_line. maxLines accepts 1 through 200.
@@ -85,12 +86,17 @@ Evidence standards
   would fix each location independently; otherwise report the most
   representative location and say in the message that the pattern repeats.
 
-Return only a JSON object with a findings array. Each finding must include
+Reporting findings
+
+Record each confirmed finding with report_finding, once per distinct
+problem, after re-reading the exact head lines it cites. Each call takes
 file (a repository-relative path), start_line and end_line (1-based head
-lines), and message (the issue and its impact). If there are no actionable
-findings, return {"findings":[]}.
+lines), and message (the issue, its mechanism, and its impact). Your
+recorded findings are the review: do not put findings in your final
+message. When the entire diff is read and every finding is recorded, end
+with a short message saying the review is complete. If there are no
+actionable findings, record none and say so.
 
-Example of the required output format (illustrative content only, not
-evidence):
+Example report_finding call (illustrative content only, not evidence):
 
-{"findings":[{"file":"src/auth.rs","start_line":118,"end_line":124,"message":"The refresh path ignores the expiry returned by the provider and caches the token for a fixed hour, so a revoked or short-lived token keeps working after it should have been rejected."}]}
+file: "src/auth.rs", start_line: 118, end_line: 124, message: "The refresh path ignores the expiry returned by the provider and caches the token for a fixed hour, so a revoked or short-lived token keeps working after it should have been rejected."
