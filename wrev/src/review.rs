@@ -133,7 +133,7 @@ pub(crate) fn run_agent(
     definitions[0]["description"] = json!(
         "Run JavaScript to read the mounted review snapshot. Use await fs.readText(path, {startLine, maxLines}) or await fs.listDir(path, {offset}). Use console.log to return results. Each invocation starts a fresh context."
     );
-    let prompt = |messages: &[Value]| {
+    let mut prompt = |messages: &[Value]| {
         crate::model::prompt(
             model_client,
             &access_token()?,
@@ -179,10 +179,41 @@ pub(crate) fn run_agent(
             &mut hook,
         )?;
     } else {
-        agent::run_turn_with_hooks(&mut messages, input, None, prompt, tool, |_| {}, &mut hook)?;
+        agent::run_turn_with_hooks(&mut messages, input, None, &mut prompt, &tool, |_| {}, &mut hook)?;
     }
     #[cfg(not(feature = "sqlite-backend"))]
-    agent::run_turn_with_hooks(&mut messages, input, None, prompt, tool, |_| {}, &mut hook)?;
+    agent::run_turn_with_hooks(&mut messages, input, None, &mut prompt, &tool, |_| {}, &mut hook)?;
+    let text = final_review_text(&messages).context("Model returned no final review")?;
+    // Backends that honor the request's structured-output format make an
+    // unparseable final message impossible. If one still arrives (a
+    // backend that ignores the format, a truncated stream), spend one
+    // extra turn asking for the same findings re-emitted as JSON only;
+    // that turn carries the same schema constraint. The durable-session
+    // path keeps the previous behaviour: the parse error surfaces.
+    #[cfg(not(feature = "sqlite-backend"))]
+    if parse_findings(&text).is_err() {
+        let mut no_op = |_: agent::Event, _: &agent::Checkpoint| Ok(());
+        if agent::run_turn_with_hooks(
+            &mut messages, REPAIR_INPUT, Some(1), &mut prompt, &tool, |_| {}, &mut no_op,
+        )
+        .is_ok()
+        {
+            if let Some(repaired) = final_review_text(&messages) {
+                return Ok(repaired);
+            }
+        }
+    }
+    Ok(text)
+}
+
+const REPAIR_INPUT: &str = "Your previous reply was not valid JSON, so it could not be used. \
+Reply with only the JSON object for the same review findings: {\"findings\": [{\"file\": \"path\", \
+\"start_line\": 1, \"end_line\": 1, \"message\": \"...\"}]}. Include every finding from your \
+previous reply. Do not call any tools and do not add any other text.";
+
+/// The reviewer's final answer: the text of the last non-commentary
+/// assistant message in the conversation.
+fn final_review_text(messages: &[Value]) -> Option<String> {
     messages
         .iter()
         .rev()
@@ -200,7 +231,25 @@ pub(crate) fn run_agent(
                 .join("\n");
             (!text.trim().is_empty()).then_some(text)
         })
-        .context("Model returned no final review")
+}
+
+/// Parse the model's final message as the findings object the review
+/// prompt promises: a JSON object with a `findings` array, optionally
+/// wrapped in a code fence. Shared by run_agent's post-loop check and
+/// benchmark_findings so both agree on what "parseable" means.
+pub(crate) fn parse_findings(review: &str) -> Result<Value> {
+    let review = review.trim();
+    let review = review
+        .strip_prefix("```json")
+        .or_else(|| review.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(review);
+    let result: Value =
+        serde_json::from_str(review).context("Wrev returned invalid ReviewBench JSON")?;
+    result["findings"]
+        .as_array()
+        .context("Wrev returned no findings array")?;
+    Ok(result)
 }
 
 pub(crate) fn benchmark_findings(
@@ -210,17 +259,10 @@ pub(crate) fn benchmark_findings(
     head: &str,
     review: &str,
 ) -> Result<Value> {
-    let review = review.trim();
-    let review = review
-        .strip_prefix("```json")
-        .or_else(|| review.strip_prefix("```"))
-        .and_then(|body| body.strip_suffix("```"))
-        .unwrap_or(review);
-    let result: Value =
-        serde_json::from_str(review).context("Wrev returned invalid ReviewBench JSON")?;
+    let result = parse_findings(review)?;
     let findings = result["findings"]
         .as_array()
-        .context("Wrev returned no findings array")?
+        .unwrap()
         .iter()
         .map(|finding| {
             let mut finding = finding
@@ -500,6 +542,30 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn parses_bare_and_fenced_findings_but_not_prose() {
+        let bare = r#"{"findings":[{"file":"a.rs","start_line":1,"end_line":2,"message":"m"}]}"#;
+        assert!(parse_findings(bare).is_ok());
+        assert!(parse_findings(&format!("```json\n{bare}\n```")).is_ok());
+        assert!(parse_findings("The change looks fine overall.").is_err());
+        assert!(parse_findings(r#"{"summary":"no findings key"}"#).is_err());
+        assert!(parse_findings("").is_err());
+    }
+
+    #[test]
+    fn final_review_text_takes_the_last_non_commentary_message() {
+        let messages = vec![
+            json!({"type":"message","role":"assistant","phase":"commentary",
+                   "content":[{"type":"output_text","text":"working on it"}]}),
+            json!({"type":"message","role":"assistant",
+                   "content":[{"type":"output_text","text":"first"}]}),
+            json!({"type":"message","role":"assistant",
+                   "content":[{"type":"output_text","text":"final"}]}),
+        ];
+        assert_eq!(final_review_text(&messages).as_deref(), Some("final"));
+        assert_eq!(final_review_text(&messages[..1]), None);
+    }
 
     #[test]
     fn verifies_label_repository_and_signature() -> Result<()> {

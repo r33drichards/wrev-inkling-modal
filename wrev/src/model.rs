@@ -98,6 +98,28 @@ fn cache_key(model: &str) -> String {
 /// definitions, and the caller's constant first message) is byte-identical
 /// across reviews, and `prompt_cache_key` pins requests with the same prefix
 /// to the same cache so the shared prefix is read back instead of re-billed.
+/// The structured-output contract for review answers, mirroring the
+/// output section of review_prompt.md and the shape parse_findings
+/// accepts: a JSON object whose `findings` array holds one object per
+/// finding. Backends that honor structured outputs (OpenAI, vLLM)
+/// constrain generation to this schema, so the final message is valid
+/// by construction instead of by prompt discipline alone. Tool calls
+/// are function-call items, not text, so the agent loop is unaffected;
+/// the constraint binds the message the reviewer ends with.
+fn findings_format() -> Value {
+    json!({"type": "json_schema", "name": "review_findings", "strict": true,
+        "schema": {"type": "object", "additionalProperties": false,
+            "required": ["findings"],
+            "properties": {"findings": {"type": "array", "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["file", "start_line", "end_line", "message"],
+                "properties": {
+                    "file": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                    "message": {"type": "string"}}}}}}})
+}
+
 fn request_body(
     model: &str,
     messages: &[Value],
@@ -110,6 +132,7 @@ fn request_body(
     let mut body = json!({"model": model, "input": input,
         "tools": tools, "store": false, "stream": true,
         "include": ["reasoning.encrypted_content"],
+        "text": {"format": findings_format()},
         "prompt_cache_key": cache_key(model)});
     if let Some(retention) = crate::config::prompt_cache_retention()? {
         body["prompt_cache_retention"] = json!(retention);
@@ -255,6 +278,22 @@ mod tests {
         // omitted unless opted in: the ChatGPT-token path rejects the field.
         assert_eq!(body["prompt_cache_key"], "wrev-review-v1:some-model");
         assert!(body.get("prompt_cache_retention").is_none());
+    }
+
+    #[test]
+    fn request_body_constrains_output_to_the_findings_schema() {
+        let body = request_body("some-model", &[], &[], "Review carefully.").unwrap();
+        let format = &body["text"]["format"];
+        assert_eq!(format["type"], "json_schema");
+        assert_eq!(format["name"], "review_findings");
+        assert_eq!(format["strict"], true);
+        let schema = &format["schema"];
+        assert_eq!(schema["required"], json!(["findings"]));
+        assert_eq!(schema["additionalProperties"], false);
+        let item = &schema["properties"]["findings"]["items"];
+        assert_eq!(item["required"],
+                   json!(["file", "start_line", "end_line", "message"]));
+        assert_eq!(item["additionalProperties"], false);
     }
 
     #[test]
