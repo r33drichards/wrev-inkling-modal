@@ -133,6 +133,23 @@ pub(crate) fn run_agent(
     definitions[0]["description"] = json!(
         "Run JavaScript to read the mounted review snapshot. Use await fs.readText(path, {startLine, maxLines}) or await fs.listDir(path, {offset}). Use console.log to return results. Each invocation starts a fresh context."
     );
+    definitions.push(json!({
+        "type": "function",
+        "name": "report_finding",
+        "description": "Record one confirmed finding for this review. Call once per distinct problem, after re-reading the exact head lines it cites. Your recorded findings are the review result; do not put findings in your final message. When the whole diff is read and every finding is recorded, end with a short message.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Repository-relative path of the file in the head revision."},
+                "start_line": {"type": "integer", "description": "First head line the finding cites (1-based)."},
+                "end_line": {"type": "integer", "description": "Last head line the finding cites (1-based)."},
+                "message": {"type": "string", "description": "The issue, its mechanism, and its impact."}
+            },
+            "required": ["file", "start_line", "end_line", "message"],
+            "additionalProperties": false
+        },
+        "strict": true
+    }));
     let prompt = |messages: &[Value]| {
         crate::model::prompt(
             model_client,
@@ -152,7 +169,13 @@ pub(crate) fn run_agent(
         }
         Ok(())
     };
+    let findings: std::cell::RefCell<Vec<Value>> = std::cell::RefCell::new(Vec::new());
+    let tool_calls = std::cell::Cell::new(0usize);
     let tool = |name: &str, args: &str| {
+        tool_calls.set(tool_calls.get() + 1);
+        if name == "report_finding" {
+            return record_finding(&mut findings.borrow_mut(), args);
+        }
         let tools = tools.get().context("Review evidence is unavailable")?;
         runtime.block_on(tools.call(name, args, false))
     };
@@ -183,7 +206,7 @@ pub(crate) fn run_agent(
     }
     #[cfg(not(feature = "sqlite-backend"))]
     agent::run_turn_with_hooks(&mut messages, input, None, prompt, tool, |_| {}, &mut hook)?;
-    messages
+    let final_text = messages
         .iter()
         .rev()
         .filter(|item| {
@@ -199,8 +222,78 @@ pub(crate) fn run_agent(
                 .collect::<Vec<_>>()
                 .join("\n");
             (!text.trim().is_empty()).then_some(text)
-        })
+        });
+    review_result(&findings.borrow(), tool_calls.get(), final_text)
         .context("Model returned no final review")
+}
+
+/// Validate one report_finding call and append it to the in-memory
+/// findings. The review result is built from these records, so the
+/// model never has to serialize its answer to be understood.
+fn record_finding(findings: &mut Vec<Value>, arguments: &str) -> Result<Value> {
+    let args: Value =
+        serde_json::from_str(arguments).context("Finding arguments are not JSON")?;
+    let file = args["file"]
+        .as_str()
+        .filter(|file| !file.trim().is_empty())
+        .context("Finding needs a file path")?;
+    let start_line = args["start_line"]
+        .as_u64()
+        .filter(|line| *line >= 1)
+        .context("Finding needs a 1-based start_line")?;
+    let end_line = args["end_line"]
+        .as_u64()
+        .filter(|line| *line >= 1)
+        .context("Finding needs a 1-based end_line")?;
+    (end_line >= start_line)
+        .then_some(())
+        .context("Finding end_line precedes start_line")?;
+    let message = args["message"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+        .context("Finding needs a message")?;
+    findings.push(json!({"file": file, "start_line": start_line,
+                         "end_line": end_line, "message": message}));
+    Ok(json!({"recorded": findings.len()}))
+}
+
+/// Choose the review result once the agent loop ends. Recorded
+/// findings win: they were built by code, not by the model's
+/// formatting. A legacy final message that already parses as findings
+/// JSON is kept. A review that used its tools but recorded nothing is
+/// an empty review. Anything else is the raw final message, and the
+/// caller's parser raises the familiar error — a model that never
+/// called a tool has not done a review worth reporting as empty.
+fn review_result(
+    recorded: &[Value],
+    tool_calls: usize,
+    final_text: Option<String>,
+) -> Option<String> {
+    if !recorded.is_empty() {
+        return Some(json!({"findings": recorded}).to_string());
+    }
+    if let Some(text) = &final_text {
+        if parses_as_findings(text) {
+            return final_text;
+        }
+    }
+    if tool_calls > 0 {
+        return Some(json!({"findings": []}).to_string());
+    }
+    final_text
+}
+
+/// Whether a final message already is the findings object the caller
+/// parses: a JSON object with a `findings` array, optionally fenced.
+fn parses_as_findings(text: &str) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text);
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|value| value["findings"].is_array())
 }
 
 pub(crate) fn benchmark_findings(
@@ -500,6 +593,47 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn records_valid_findings_and_rejects_bad_ones() {
+        let mut findings = Vec::new();
+        let ok = r#"{"file":"src/a.rs","start_line":3,"end_line":5,"message":"m"}"#;
+        assert_eq!(record_finding(&mut findings, ok).unwrap()["recorded"], 1);
+        assert_eq!(findings.len(), 1);
+        for bad in [
+            "not json",
+            r#"{"start_line":3,"end_line":5,"message":"m"}"#,
+            r#"{"file":" ","start_line":3,"end_line":5,"message":"m"}"#,
+            r#"{"file":"src/a.rs","start_line":0,"end_line":5,"message":"m"}"#,
+            r#"{"file":"src/a.rs","start_line":5,"end_line":3,"message":"m"}"#,
+            r#"{"file":"src/a.rs","start_line":3,"end_line":5,"message":""}"#,
+        ] {
+            assert!(record_finding(&mut findings, bad).is_err(), "{bad}");
+        }
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn review_result_prefers_recorded_findings() {
+        let recorded = vec![json!({"file":"a.rs","start_line":1,"end_line":1,"message":"m"})];
+        let result = review_result(&recorded, 0, Some("prose".to_owned())).unwrap();
+        assert!(parses_as_findings(&result));
+        // Legacy JSON answers still work when nothing was recorded.
+        let legacy = r#"{"findings":[]}"#.to_owned();
+        assert_eq!(review_result(&[], 0, Some(legacy.clone())), Some(legacy));
+        // A review that worked but recorded nothing is an empty review.
+        assert_eq!(
+            review_result(&[], 2, Some("No issues found.".to_owned())).as_deref(),
+            Some(r#"{"findings":[]}"#)
+        );
+        // No tools, no findings, prose: pass the text through so the
+        // caller's parser raises its error, as before.
+        assert_eq!(
+            review_result(&[], 0, Some("No issues found.".to_owned())).as_deref(),
+            Some("No issues found.")
+        );
+        assert_eq!(review_result(&[], 0, None), None);
+    }
 
     #[test]
     fn verifies_label_repository_and_signature() -> Result<()> {
