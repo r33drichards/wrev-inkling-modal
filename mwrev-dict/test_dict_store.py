@@ -228,6 +228,21 @@ class DictStoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.claim(id))
 
 
+    async def test_released_attempt_error_is_recorded_on_terminal_failure(self):
+        id = await self.store.persist(self.event)
+        await self.store.dispatch(id, self.spawned)
+        token, _ = await self.store.claim(id)
+        await self.store.release_attempt(id, token, {"type":"ReviewError","message":"boom"})
+        self.time += 61
+        await self.store.recover_abandoned()
+        retry, _ = await self.store.claim(id)
+        await self.store.release_attempt(id, retry, {"type":"ReviewError","message":"boom again"})
+        self.time += 61
+        await self.store.recover_abandoned()
+        job = json.loads(self.data.raw)["jobs"][id]
+        self.assertEqual(job["result"], {"state":"failed",
+            "error":{"type":"ReviewError","message":"boom again"}})
+
     async def test_legacy_seed_preserves_delivery_and_allows_new_activation(self):
         identity = [7,11,4,"a"*40,"b"*40]
         manifest = [(1,identity,"completed",self.time,["deadbeef"])]
