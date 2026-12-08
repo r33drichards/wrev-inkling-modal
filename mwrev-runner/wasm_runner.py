@@ -3,6 +3,7 @@ import json
 import os
 import select
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -67,12 +68,37 @@ def send(stream, frame, deadline):
         except BlockingIOError:
             continue
 
+def _stderr_tail(err_file):
+    if err_file is None:
+        return ""
+    try:
+        err_file.flush()
+        size = err_file.seek(0, 2)
+        err_file.seek(max(0, size - 1000))
+        return err_file.read().decode(errors="replace").strip()[-500:]
+    except (OSError, ValueError):
+        return ""
+
 def run(command, model_call, expected, *, deadline=None, synthetic_fixture_debug=False):
     """model_call(body, remaining_seconds) returns the completed output array."""
     if deadline is None:
         deadline = time.monotonic() + REVIEW_TIMEOUT_SECONDS
+    err_file = None if synthetic_fixture_debug else tempfile.TemporaryFile()
+    try:
+        return _run_guest(command, model_call, expected, deadline, err_file,
+                          synthetic_fixture_debug)
+    except ReviewError as exc:
+        tail = _stderr_tail(err_file)
+        if tail and "guest stderr tail" not in str(exc):
+            raise ReviewError(f"{exc}; guest stderr tail: {tail}") from exc
+        raise
+    finally:
+        if err_file is not None:
+            err_file.close()
+
+def _run_guest(command, model_call, expected, deadline, err_file, synthetic_fixture_debug):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=None if synthetic_fixture_debug else subprocess.DEVNULL, env={}, bufsize=0) as guest:
+                          stderr=None if synthetic_fixture_debug else err_file, env={}, bufsize=0) as guest:
         try:
             frames = Frames(guest.stdout)
             turns = 0

@@ -3,16 +3,31 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
+import traceback
 
 from comment import start, finish
 from github_app import Pull, api, installation_token, trigger_labels
 from gateway import wait_ready, ReviewModel
-from wasm_runner import REVIEW_TIMEOUT_SECONDS, remaining, run, wasi_arguments
+from wasm_runner import REVIEW_TIMEOUT_SECONDS, ReviewError, remaining, run, wasi_arguments
 
 PREPARE_TIMEOUT = 300
+
+_SECRET_SHAPES = re.compile(
+    r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|x-access-token:[^@\s]+)")
+
+def summarize_error(exc):
+    """Compact, scrubbed error summary for operator state and logs.
+
+    Internal error types already keep secrets and response bodies out of
+    their messages; scrub token shapes anyway before anything is stored.
+    The summary is operator-visible only and never reaches GitHub.
+    """
+    return {"type": type(exc).__name__,
+            "message": _SECRET_SHAPES.sub("[redacted]", str(exc))[:300]}
 
 async def sync(fn, *args, **kwargs):
     return await asyncio.to_thread(fn, *args, **kwargs)
@@ -51,13 +66,22 @@ class Worker:
                 "title": initial.get("title"), "body": initial.get("body"),
             }))
             evidence = root / "evidence"
-            subprocess.run([str(cfg.native), "prepare-review", str(request), str(evidence)],
-                           check=True, timeout=min(PREPARE_TIMEOUT, remaining(deadline)),
-                           env={"PATH":"/usr/bin:/bin", "HOME":temp, "GIT_TERMINAL_PROMPT":"0",
-                                "GIT_CONFIG_GLOBAL":"/dev/null", "GIT_CONFIG_NOSYSTEM":"1",
-                                "WREV_GITHUB_TOKEN":token},
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
+            prepare_log = root / "prepare.stderr"
+            with open(prepare_log, "wb") as err:
+                try:
+                    subprocess.run([str(cfg.native), "prepare-review", str(request), str(evidence)],
+                                   check=True, timeout=min(PREPARE_TIMEOUT, remaining(deadline)),
+                                   env={"PATH":"/usr/bin:/bin", "HOME":temp, "GIT_TERMINAL_PROMPT":"0",
+                                        "GIT_CONFIG_GLOBAL":"/dev/null", "GIT_CONFIG_NOSYSTEM":"1",
+                                        "WREV_GITHUB_TOKEN":token},
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=err)
+                except subprocess.CalledProcessError as exc:
+                    tail = prepare_log.read_bytes()[-500:].decode(errors="replace").strip()
+                    raise ReviewError(f"prepare-review exited {exc.returncode}: {tail}") from exc
+                except subprocess.TimeoutExpired as exc:
+                    tail = prepare_log.read_bytes()[-500:].decode(errors="replace").strip()
+                    raise ReviewError(f"prepare-review timed out: {tail}") from exc
             wait_ready(cfg.model_origin, cfg.model_auth, deadline=deadline)
             expected = {"repo":f"https://github.com/{repo}", "pr_number":pr, "base":base, "head":head}
             return run(wasi_arguments(cfg.wasmtime, cfg.component, evidence, inputs),
@@ -91,9 +115,13 @@ class Worker:
                 "state":state, **({"review":payload} if state == "completed" else {}),
             })
             return state if ok else "claim_lost"
-        except Exception:
-            # No raw GitHub, git, or model exception crosses the service boundary.
-            await self.store.release_attempt(review_id, attempt)
+        except Exception as exc:
+            # No raw GitHub, git, or model exception crosses the service
+            # boundary into GitHub. A scrubbed summary is kept in operator
+            # state and the traceback in the function log, so a failed
+            # review is diagnosable instead of a bare "failed".
+            traceback.print_exc()
+            await self.store.release_attempt(review_id, attempt, summarize_error(exc))
             return "retry_pending"
 
     def publish_terminal(self, write, id, head, base, comment_id, result):

@@ -30,6 +30,19 @@ class WorkerTest(IsolatedAsyncioTestCase):
         self.assertEqual(await worker.execute(25), "completed")
         worker.store.finish.assert_awaited_once_with(25,"claim",{"state":"completed","review":{"findings":[]}})
 
+    async def test_failure_records_scrubbed_error_summary(self):
+        worker = service.Worker(AsyncMock(), SimpleNamespace(app_id=2, comments=False))
+        worker.store.claim.return_value = ("claim",(22,33,4,"a"*40,"b"*40))
+        worker.pull = Mock(side_effect=RuntimeError("token ghp_" + "x"*30 + " rejected"))
+        with patch.object(service.traceback, "print_exc"):
+            self.assertEqual(await worker.execute(25), "retry_pending")
+        call = worker.store.release_attempt.await_args
+        self.assertEqual(call.args[:2], (25, "claim"))
+        summary = call.args[2]
+        self.assertEqual(summary["type"], "RuntimeError")
+        self.assertNotIn("ghp_", summary["message"])
+        self.assertIn("[redacted]", summary["message"])
+
     async def test_removed_label_does_not_start_or_infer(self):
         worker = service.Worker(AsyncMock(), SimpleNamespace(app_id=2, comments=True))
         worker.store.claim.return_value = ("claim",(22,33,4,"a"*40,"b"*40))

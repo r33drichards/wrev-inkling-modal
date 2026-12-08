@@ -190,7 +190,10 @@ class Store:
             AND result IS NOT NULL
             """, (review_id, comment_id))
 
-    async def release_attempt(self, review_id, token):
+    async def release_attempt(self, review_id, token, error=None):
+        # The dict backend records the error summary on the job. The
+        # Postgres schema has no field for it yet, so it is accepted and
+        # dropped here to keep the worker backend-agnostic.
         async with await self.connect() as conn:
             await conn.execute("""
             UPDATE mwrev_review SET expires_at=now()+interval '60 seconds'

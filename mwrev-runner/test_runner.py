@@ -18,6 +18,12 @@ print(json.dumps({'type':'review.result','result':{'pr':{'head':'expected','pr_n
         with self.assertRaisesRegex(wasm_runner.ReviewError, "pinned PR"):
             wasm_runner.run(command, lambda body, timeout: [], {"head": "stale"})
 
+    def test_guest_stderr_tail_is_attached_to_failure(self):
+        command = [sys.executable, "-c",
+                   "import sys; sys.stderr.write('guest boom\n'); sys.exit(3)"]
+        with self.assertRaisesRegex(wasm_runner.ReviewError, "guest boom"):
+            wasm_runner.run(command, lambda body, timeout: [], {})
+
     def test_no_http_network_grant(self):
         args = wasm_runner.wasi_arguments(Path("/bin/wasmtime"), Path("/app/wrev.wasm"),
                                                   Path("/tmp/data"), Path("/tmp/input"))

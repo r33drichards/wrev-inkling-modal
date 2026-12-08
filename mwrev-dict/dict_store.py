@@ -83,6 +83,7 @@ class Coordinator:
                 "identity":identity, "result":None, "published_at":None, "terminal_at":None,
                 "dispatch_after":now, "dispatch_attempts":0, "dispatch_token":None, "call":None,
                 "attempt":None, "attempts":0, "expires_at":0, "comment":None, "publish_after":now,
+                "last_error":None,
             }
         state["deliveries"][key] = id
         return id, True
@@ -151,9 +152,11 @@ class Coordinator:
         j.update(comment=comment, publish_after=now)
         return True, True
 
-    def release_attempt(self, state, now, id, token):
+    def release_attempt(self, state, now, id, token, error=None):
         j = state["jobs"].get(id)
         if self.owns(j, now, token):
+            if error is not None:
+                j["last_error"] = error
             j["expires_at"] = min(j["expires_at"], now + RETRY)
             return None, True
         return None, False
@@ -191,6 +194,7 @@ class Coordinator:
                     "published_at":timestamp, "terminal_at":timestamp,
                     "dispatch_after":timestamp, "dispatch_attempts":0, "dispatch_token":None, "call":None,
                     "attempt":None, "attempts":0, "expires_at":0, "comment":None, "publish_after":timestamp,
+                    "last_error":None,
                 }
                 added += 1
             for delivery in deliveries:
@@ -237,7 +241,10 @@ class Coordinator:
             if j["attempt"] is None and j["call"] is None and now < j["dispatch_after"]:
                 continue
             if j["attempts"] >= MODEL_ATTEMPTS or j["dispatch_attempts"] >= DISPATCH_ATTEMPTS:
-                j.update(result={"state":"failed"}, terminal_at=now)
+                result = {"state":"failed"}
+                if j.get("last_error"):
+                    result["error"] = j["last_error"]
+                j.update(result=result, terminal_at=now)
                 dirty = True
             elif j["call"] is not None or j["attempt"] is not None:
                 j.update(call=None, dispatch_after=now, attempt=None, dispatch_token=None)
@@ -292,8 +299,8 @@ class DictStore:
     async def mark_published(self, id, comment):
         return await self.call("mark_published", id, comment)
 
-    async def release_attempt(self, id, token):
-        return await self.call("release_attempt", id, token)
+    async def release_attempt(self, id, token, error=None):
+        return await self.call("release_attempt", id, token, error)
 
     async def recover_abandoned(self, confirmed_terminal=None):
         ended = []
